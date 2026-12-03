@@ -5,6 +5,11 @@ and match the `v<version>` git tags.
 
 ## [Unreleased]
 
+### Fixed
+- Logs keep updating when the pod's node has run out of file watchers (the kubelet's
+  "failed to create fsnotify watcher: too many open files"). Instead of showing that error as
+  a log line and stopping, the tab fetches new lines every 2 seconds and says so.
+
 ## [1.3.4] - 2026-12-03
 
 ### Added

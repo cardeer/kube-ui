@@ -142,6 +142,11 @@ enum Msg {
         src: usize,
         line: LogLine,
     },
+    /// A log stream switched to fetching every few seconds (see `kube_ops::stream_logs`).
+    LogPolling {
+        id: u64,
+        src: usize,
+    },
     LogEnded {
         id: u64,
         src: usize,
@@ -228,6 +233,7 @@ impl Msg {
             Msg::LogPods { id, .. }
             | Msg::LogLine { id, .. }
             | Msg::LogEnded { id, .. }
+            | Msg::LogPolling { id, .. }
             | Msg::LogOlder { id, .. } => Some(*id),
             _ => None,
         }

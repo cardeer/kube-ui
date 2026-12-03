@@ -96,6 +96,8 @@ struct Source {
     color: Color,
     handle: Option<JoinHandle<()>>,
     streaming: bool,
+    /// Still live, but fetched every few seconds: the node can't follow its log file.
+    polling: bool,
     status: Option<String>,
     visible: bool,
     /// Lines from this pod currently in the buffer; sizes its "load older" request.
@@ -472,6 +474,7 @@ impl LogView {
                 pod,
                 handle: None,
                 streaming: false,
+                polling: false,
                 status: None,
                 held: 0,
             })
@@ -493,13 +496,19 @@ impl LogView {
                 bus.clone(),
             );
             source.streaming = true;
+            source.polling = false;
             source.status = None;
             source.held = 0;
             source.handle = Some(rt.spawn(async move {
-                let line_bus = bus.clone();
-                let result = kube_ops::stream_logs(client, ns, pod, opts, |line| {
-                    line_bus.send(Msg::LogLine { id, src, line })
-                })
+                let (line_bus, poll_bus) = (bus.clone(), bus.clone());
+                let result = kube_ops::stream_logs(
+                    client,
+                    ns,
+                    pod,
+                    opts,
+                    |line| line_bus.send(Msg::LogLine { id, src, line }),
+                    move || poll_bus.send(Msg::LogPolling { id, src }),
+                )
                 .await;
                 bus.send(Msg::LogEnded {
                     id,
@@ -535,9 +544,19 @@ impl LogView {
                 self.insert(ViewLine::new(src, line));
                 self.new_lines = true;
             }
+            Msg::LogPolling { src, .. } => {
+                if let Some(s) = self.sources.get_mut(src) {
+                    s.polling = true;
+                    s.status = Some(format!(
+                        "Updating every {}s: the node has no file watchers left to follow this log live",
+                        kube_ops::LOG_POLL.as_secs()
+                    ));
+                }
+            }
             Msg::LogEnded { src, error, .. } => {
                 if let Some(s) = self.sources.get_mut(src) {
                     s.streaming = false;
+                    s.polling = false;
                     s.status = Some(match error {
                         // `--previous` on a container that never restarted.
                         Some(e) if e.contains("previous terminated container") => {
@@ -1254,7 +1273,9 @@ impl LogView {
                 } else {
                     theme::TEXT_FAINT
                 };
-                let glyph = if s.streaming {
+                let glyph = if s.polling {
+                    icon::CLOCK
+                } else if s.streaming {
                     icon::CIRCLE
                 } else {
                     icon::WARNING_CIRCLE
@@ -1289,10 +1310,11 @@ impl LogView {
         } else if let Some(st) = self
             .sources
             .first()
-            .filter(|s| !s.streaming)
+            .filter(|s| !s.streaming || s.polling)
             .and_then(|s| s.status.as_ref())
         {
-            let color = if st == "Stream ended" || st.starts_with("No previous run") {
+            let polling = self.sources.first().is_some_and(|s| s.polling);
+            let color = if polling || st == "Stream ended" || st.starts_with("No previous run") {
                 theme::TEXT_MUTED
             } else {
                 YELLOW

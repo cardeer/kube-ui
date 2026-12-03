@@ -612,21 +612,114 @@ fn log_params(opts: &LogOptions, follow: bool) -> LogParams {
 }
 
 /// Streams log lines into `on_line` until the stream ends (or forever, when following).
+///
+/// Following needs a file watcher on the node. When the kubelet has none left (the node's
+/// inotify limit), it sends that error as a line and closes the stream; then this calls
+/// `on_poll` once and keeps going by fetching new lines every [`LOG_POLL`] instead.
 pub async fn stream_logs(
     client: Client,
     ns: String,
     pod: String,
     opts: LogOptions,
     mut on_line: impl FnMut(LogLine),
+    on_poll: impl FnOnce(),
 ) -> Result<()> {
     let api: Api<Pod> = Api::namespaced(client, &ns);
-    let lp = log_params(&opts, !opts.previous);
-    let lines = api.log_stream(&pod, &lp).await?.lines();
-    futures::pin_mut!(lines);
-    while let Some(line) = lines.try_next().await? {
-        on_line(LogLine::parse(&line));
+    let follow = !opts.previous;
+    let lp = log_params(&opts, follow);
+    let mut seen = Seen::default();
+    let mut no_watcher = false;
+    {
+        let lines = api.log_stream(&pod, &lp).await?.lines();
+        futures::pin_mut!(lines);
+        while let Some(line) = lines.try_next().await? {
+            if follow && is_watcher_error(&line) {
+                no_watcher = true;
+                break;
+            }
+            let line = LogLine::parse(&line);
+            seen.note(&line);
+            on_line(line);
+        }
     }
-    Ok(())
+    if !no_watcher {
+        return Ok(());
+    }
+    on_poll();
+    loop {
+        tokio::time::sleep(LOG_POLL).await;
+        let mut lp = log_params(&opts, false);
+        if let Some(last) = seen.last {
+            // `sinceTime` has whole-second precision; `Seen` drops what was already shown.
+            lp.since_time = Timestamp::from_second(last.as_second()).ok();
+            lp.tail_lines = None;
+        }
+        let text = api.logs(&pod, &lp).await?;
+        for line in seen.fresh(&text) {
+            on_line(line);
+        }
+    }
+}
+
+/// How often logs are fetched when the node can't follow them.
+pub const LOG_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The kubelet's errors when it can't watch a container's log file for `follow`.
+fn is_watcher_error(raw: &str) -> bool {
+    let raw = raw.trim_start();
+    raw.starts_with("failed to create fsnotify watcher")
+        || (raw.starts_with("failed to watch file") && raw.contains("no space left on device"))
+}
+
+/// The newest line timestamp shown, and how many lines carry it, so repeated fetches
+/// from that second on show each line once.
+#[derive(Default)]
+struct Seen {
+    last: Option<Timestamp>,
+    at_last: usize,
+}
+
+impl Seen {
+    fn note(&mut self, line: &LogLine) {
+        let Ok(t) = line.ts.parse::<Timestamp>() else {
+            return;
+        };
+        match self.last {
+            Some(last) if t == last => self.at_last += 1,
+            Some(last) if t < last => {}
+            _ => {
+                self.last = Some(t);
+                self.at_last = 1;
+            }
+        }
+    }
+
+    /// The lines of a fetch not shown yet. Lines without a timestamp can't be told apart
+    /// from ones already shown, so they're dropped.
+    fn fresh(&mut self, text: &str) -> Vec<LogLine> {
+        let mut skip_at_last = self.at_last;
+        let mut out = Vec::new();
+        for raw in text.lines() {
+            let line = LogLine::parse(raw);
+            let Ok(t) = line.ts.parse::<Timestamp>() else {
+                continue;
+            };
+            if let Some(last) = self.last {
+                if t < last {
+                    continue;
+                }
+                if t == last && skip_at_last > 0 {
+                    skip_at_last -= 1;
+                    continue;
+                }
+            }
+            out.push(line);
+        }
+        for line in &out {
+            self.note(line);
+        }
+        out
+    }
 }
 
 /// Pods to stream logs from, as (name, container names), sorted by name. Either all pods
@@ -2264,6 +2357,41 @@ mod tests {
         assert_eq!(format_bytes(16.0 * 1024f64.powi(3)), "16.0 GiB");
         assert_eq!(format_cpu(3900.0), "3.9");
         assert_eq!(format_cpu(4000.0), "4");
+    }
+
+    #[test]
+    fn watcher_errors() {
+        assert!(is_watcher_error(
+            "failed to create fsnotify watcher: too many open files"
+        ));
+        assert!(is_watcher_error(
+            r#"failed to watch file "/var/log/pods/x/0.log": no space left on device"#
+        ));
+        assert!(!is_watcher_error(
+            "2026-12-03T10:00:00.1Z failed to create fsnotify watcher in my app"
+        ));
+    }
+
+    /// Polls ask from the last second shown; lines already shown come back and are dropped,
+    /// even several lines in the same instant, and nanosecond widths that sort wrongly as text.
+    #[test]
+    fn polling_shows_each_line_once() {
+        let mut seen = Seen::default();
+        for raw in [
+            "2026-12-03T10:00:05.1Z a",
+            "2026-12-03T10:00:05.12Z b",
+            "2026-12-03T10:00:05.12Z c",
+        ] {
+            seen.note(&LogLine::parse(raw));
+        }
+        let fetch = "2026-12-03T10:00:05.1Z a\n2026-12-03T10:00:05.12Z b\n2026-12-03T10:00:05.12Z c\n\
+                     2026-12-03T10:00:05.12Z d\n2026-12-03T10:00:06Z e\nno timestamp\n";
+        let texts: Vec<_> = seen.fresh(fetch).into_iter().map(|l| l.text).collect();
+        assert_eq!(texts, ["d", "e"]);
+        assert!(seen.fresh(fetch).is_empty());
+        // Nothing seen yet (the stream failed before any line): everything is new.
+        let mut empty = Seen::default();
+        assert_eq!(empty.fresh("2026-12-03T10:00:06Z e\n").len(), 1);
     }
 }
 
