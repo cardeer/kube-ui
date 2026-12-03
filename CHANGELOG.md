@@ -5,6 +5,14 @@ and match the `v<version>` git tags.
 
 ## [Unreleased]
 
+### Added
+- Paste a kubeconfig instead of picking a file: "Paste kubeconfig text…" in the new tab
+  (+) menu and on the welcome screen opens it in the editor. Name the file and Save and open
+  writes it to `~/.kube/<name>` (readable only by you) and opens it in a new tab.
+- View and edit existing kubeconfig files: "View" beside each file in Settings, or "View this
+  kubeconfig" in the Config picker. Saving checks the file is a valid kubeconfig and
+  reconnects the tabs that use it.
+
 ## [1.3.3] - 2026-11-24
 
 ### Added

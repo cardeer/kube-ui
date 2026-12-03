@@ -18,6 +18,7 @@ type El<'a> = Element<'a, Message>;
 pub const POPUP_SEARCH: &str = "popup-search";
 pub const YAML_EDITOR: &str = "yaml-editor";
 pub const NEW_TAB_BUTTON: &str = "new-tab";
+pub const KUBECONFIG_NAME: &str = "kubeconfig-name";
 const KUBECONFIG_BUTTON: &str = "kubeconfig-picker";
 const CONTEXT_BUTTON: &str = "context-picker";
 const NAMESPACE_BUTTON: &str = "namespace-picker";
@@ -90,6 +91,12 @@ impl App {
             ))
             .width(260)
             .center_x(260),
+            theme::vspace(6.0),
+            theme::secondary_button(
+                Some(icon::FILE_CODE),
+                "Paste kubeconfig text…",
+                Some(Message::PasteKubeconfig),
+            ),
         ]
         .align_x(iced::Center);
         if let Some(default) = default_kubeconfig() {
@@ -624,6 +631,11 @@ impl App {
             }
             buttons = buttons.push(theme::small_button(
                 None,
+                "View",
+                Some(Message::ViewKubeconfig(p.clone())),
+            ));
+            buttons = buttons.push(theme::small_button(
+                None,
                 "Open in new tab",
                 Some(Message::AddWorkspace(p.clone(), None)),
             ));
@@ -953,7 +965,7 @@ impl App {
                     self.view_intercept_dialog(d),
                     Some(Message::Tp(super::telepresence::TpMsg::Cancel)),
                 )
-            } else if let Some(y) = self.yaml.as_ref().filter(|_| !self.settings.yaml_docked) {
+            } else if let Some(y) = self.yaml.as_ref().filter(|_| !self.yaml_docked()) {
                 (self.view_yaml(y), None)
             } else if self.changelog_open {
                 (
@@ -1117,7 +1129,7 @@ impl App {
             )
         };
         let mut col = column![].spacing(6);
-        let mut toggle = Some(toggle);
+        let mut toggle = y.kubeconfig.is_none().then_some(toggle);
         if !docked {
             let title = if y.editing && y.dirty && !y.create {
                 format!("{} (edited)", y.title)
@@ -1156,7 +1168,11 @@ impl App {
             Some(Ok(original)) => {
                 let mut bar = row![].spacing(8).align_y(iced::Center);
                 if y.editing {
-                    let (glyph, label) = if y.create {
+                    let (glyph, label) = if matches!(y.kubeconfig, Some(KubeconfigDoc::New(_))) {
+                        (icon::FLOPPY_DISK, "Save and open")
+                    } else if y.kubeconfig.is_some() {
+                        (icon::FLOPPY_DISK, "Save")
+                    } else if y.create {
                         (icon::PLUS, "Create")
                     } else {
                         (icon::FLOPPY_DISK, "Apply")
@@ -1168,7 +1184,13 @@ impl App {
                             label,
                             can_apply.then_some(Message::YamlApply),
                         ),
-                        "Replace the object with this YAML (⌘S)",
+                        if matches!(y.kubeconfig, Some(KubeconfigDoc::New(_))) {
+                            "Save to ~/.kube and open it in a new tab (⌘S)"
+                        } else if y.kubeconfig.is_some() {
+                            "Write the file and reconnect the tabs that use it (⌘S)"
+                        } else {
+                            "Replace the object with this YAML (⌘S)"
+                        },
                     ));
                     bar = bar.push(theme::secondary_button(
                         None,
@@ -1191,7 +1213,19 @@ impl App {
                     ));
                 }
                 bar = bar.push(theme::fill_space());
-                if y.create {
+                if let Some(KubeconfigDoc::New(name)) = &y.kubeconfig {
+                    bar = bar.push(theme::faint("File name  ~/.kube/"));
+                    bar = bar.push(
+                        text_input("my-cluster", name)
+                            .id(KUBECONFIG_NAME)
+                            .on_input(Message::KubeconfigName)
+                            .on_submit(Message::YamlApply)
+                            .size(theme::BODY)
+                            .padding([5, 8])
+                            .width(200)
+                            .style(theme::input),
+                    );
+                } else if y.create {
                     bar = bar.push(theme::faint(format!(
                         "Namespace defaults to {}",
                         y.namespace
@@ -1422,6 +1456,12 @@ impl App {
             theme::TEXT,
             Some(Message::BrowseNewTab),
         ));
+        col = col.push(theme::menu_entry(
+            Some(icon::FILE_CODE),
+            "Paste kubeconfig text…",
+            theme::TEXT,
+            Some(Message::PasteKubeconfig),
+        ));
         col.into()
     }
 
@@ -1442,6 +1482,14 @@ impl App {
             theme::TEXT,
             Some(Message::BrowseKubeconfig),
         ));
+        if let Some(p) = active {
+            col = col.push(theme::menu_entry(
+                Some(icon::FILE_CODE),
+                "View this kubeconfig",
+                theme::TEXT,
+                Some(Message::ViewKubeconfig(p)),
+            ));
+        }
         col.into()
     }
 

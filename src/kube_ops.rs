@@ -61,6 +61,12 @@ pub fn read_kubeconfig(path: &Path) -> Result<KubeconfigInfo> {
     })
 }
 
+/// How many contexts a kubeconfig's text has, or why it isn't a kubeconfig.
+pub fn kubeconfig_contexts(text: &str) -> Result<usize> {
+    let kc = Kubeconfig::from_yaml(text).context("not a valid kubeconfig")?;
+    Ok(kc.contexts.len())
+}
+
 /// Clients for one context. `logs` may negotiate HTTP/2: some API proxies (e.g. Rancher)
 /// never answer `follow=true` log requests over HTTP/1.1. Everything else, port-forward
 /// included, needs HTTP/1.1 upgrades and goes through `main`.

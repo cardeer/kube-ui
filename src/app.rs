@@ -453,6 +453,16 @@ struct YamlView {
     create: bool,
     /// Undo / redo of the edit buffer.
     history: code_editor::History,
+    /// Set when the editor holds a kubeconfig rather than a cluster object.
+    kubeconfig: Option<KubeconfigDoc>,
+}
+
+/// A kubeconfig in the YAML editor.
+enum KubeconfigDoc {
+    /// Pasted or typed in; saved to ~/.kube under this file name.
+    New(String),
+    /// An existing file, viewed (and edited) in place.
+    File(PathBuf),
 }
 
 #[derive(PartialEq)]
@@ -605,6 +615,12 @@ pub enum Message {
     CloseWorkspace(usize),
     AddWorkspace(PathBuf, Option<String>),
     BrowseNewTab,
+    /// Open the editor to paste a kubeconfig, saved to a file and opened in a new tab.
+    PasteKubeconfig,
+    /// Show a kubeconfig file in the editor (Edit to change it).
+    ViewKubeconfig(PathBuf),
+    /// The file name typed for a pasted kubeconfig.
+    KubeconfigName(String),
     UseKubeconfig(PathBuf),
     BrowseKubeconfig,
     SwitchContext(String),
@@ -1048,6 +1064,16 @@ impl App {
                     self.add_workspace(path, None, None);
                 }
             }
+            Message::PasteKubeconfig => return self.open_paste_kubeconfig(),
+            Message::ViewKubeconfig(path) => self.open_kubeconfig_file(path),
+            Message::KubeconfigName(name) => {
+                if let Some(y) = self.yaml.as_mut() {
+                    if let Some(KubeconfigDoc::New(n)) = &mut y.kubeconfig {
+                        *n = name;
+                        y.save_error = None;
+                    }
+                }
+            }
             Message::UseKubeconfig(path) => {
                 self.popup = None;
                 if let Some(ws) = self.workspaces.get_mut(self.active) {
@@ -1322,7 +1348,16 @@ impl App {
                 }
             }
             Message::YamlReload => {
-                if let Some(y) = &self.yaml {
+                let file = self.yaml.as_ref().and_then(|y| match &y.kubeconfig {
+                    Some(KubeconfigDoc::File(path)) => Some((path.clone(), y.editing)),
+                    _ => None,
+                });
+                if let Some((path, editing)) = file {
+                    self.open_kubeconfig_file(path);
+                    if editing {
+                        return self.handle(Message::YamlEdit);
+                    }
+                } else if let Some(y) = &self.yaml {
                     let (kind, ns, name, editing) =
                         (y.kind, y.namespace.clone(), y.name.clone(), y.editing);
                     self.open_yaml(kind, ns, name);
@@ -2243,9 +2278,141 @@ impl App {
             parse_error: None,
             create: true,
             history: Default::default(),
+            kubeconfig: None,
         });
         self.focus_yaml_tab();
         operation::focus(view::YAML_EDITOR)
+    }
+
+    /// The editor on an empty kubeconfig: paste one in, name the file, and save it to
+    /// ~/.kube, which opens it in a new tab.
+    fn open_paste_kubeconfig(&mut self) -> Task<Message> {
+        self.popup = None;
+        let text = KUBECONFIG_TEMPLATE.to_string();
+        self.yaml = Some(YamlView {
+            title: "New kubeconfig".into(),
+            ws: 0,
+            kind: Kind::Pod,
+            namespace: String::new(),
+            name: String::new(),
+            content: text_editor::Content::with_text(&text),
+            text: Some(Ok(text)),
+            editing: true,
+            dirty: true,
+            edit_on_load: false,
+            saving: false,
+            save_error: None,
+            parse_error: None,
+            create: true,
+            history: Default::default(),
+            kubeconfig: Some(KubeconfigDoc::New(String::new())),
+        });
+        // Selected, so pasting replaces the example.
+        if let Some(y) = self.yaml.as_mut() {
+            y.content.perform(text_editor::Action::SelectAll);
+        }
+        operation::focus(view::YAML_EDITOR)
+    }
+
+    /// An existing kubeconfig file in the editor, read-only until Edit.
+    fn open_kubeconfig_file(&mut self, path: PathBuf) {
+        self.popup = None;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Couldn't read {}: {e}", display_path(&path)));
+        let content = match &text {
+            Ok(t) => text_editor::Content::with_text(t),
+            Err(_) => text_editor::Content::new(),
+        };
+        self.yaml = Some(YamlView {
+            title: display_path(&path),
+            ws: 0,
+            kind: Kind::Pod,
+            namespace: String::new(),
+            name: String::new(),
+            content,
+            text: Some(text),
+            editing: false,
+            dirty: false,
+            edit_on_load: false,
+            saving: false,
+            save_error: None,
+            parse_error: None,
+            create: false,
+            history: Default::default(),
+            kubeconfig: Some(KubeconfigDoc::File(path)),
+        });
+    }
+
+    /// Saves the kubeconfig in the editor: a pasted one to ~/.kube/<name>, opened in a new
+    /// tab; an existing file in place, reconnecting the tabs that use it.
+    fn save_kubeconfig(&mut self) {
+        let Some(y) = self.yaml.as_mut() else { return };
+        let text = y.content.text();
+        let check = || -> Result<(), String> {
+            let contexts = kube_ops::kubeconfig_contexts(&text).map_err(err_string)?;
+            if contexts == 0 {
+                return Err("This kubeconfig has no contexts.".into());
+            }
+            Ok(())
+        };
+        match &y.kubeconfig {
+            Some(KubeconfigDoc::New(name)) => {
+                let result = (|| -> Result<PathBuf, String> {
+                    let name = name.trim();
+                    if name.is_empty() {
+                        return Err("Name the file first.".into());
+                    }
+                    if name.contains(['/', '\\']) || name == "." || name == ".." {
+                        return Err("The file name can't contain slashes.".into());
+                    }
+                    check()?;
+                    let dir = dirs::home_dir()
+                        .ok_or("Couldn't find your home folder.")?
+                        .join(".kube");
+                    let path = dir.join(name);
+                    if path.exists() {
+                        return Err(format!(
+                            "{} already exists. Pick another name.",
+                            display_path(&path)
+                        ));
+                    }
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    write_private(&path, &text).map_err(|e| e.to_string())?;
+                    Ok(path)
+                })();
+                match result {
+                    Ok(path) => {
+                        self.yaml = None;
+                        self.toast(format!("Saved {}", display_path(&path)), false);
+                        self.add_workspace(path, None, None);
+                    }
+                    Err(e) => y.save_error = Some(e),
+                }
+            }
+            Some(KubeconfigDoc::File(path)) => {
+                let path = path.clone();
+                let result = check().and_then(|()| {
+                    std::fs::write(&path, &text)
+                        .map_err(|e| format!("Couldn't save {}: {e}", display_path(&path)))
+                });
+                if let Err(e) = result {
+                    y.save_error = Some(e);
+                    return;
+                }
+                y.text = Some(Ok(text.clone()));
+                y.editing = false;
+                y.dirty = false;
+                y.save_error = None;
+                y.parse_error = None;
+                y.history = Default::default();
+                for ws in self.workspaces.iter_mut().filter(|w| w.kubeconfig_path == path) {
+                    let context = ws.context.clone();
+                    ws.load_kubeconfig(path.clone(), context, &mut self.settings);
+                }
+                self.toast(format!("Saved {}", display_path(&path)), false);
+            }
+            None => {}
+        }
     }
 
     fn open_yaml(&mut self, kind: Kind, ns: String, name: String) {
@@ -2273,6 +2440,7 @@ impl App {
             parse_error: None,
             create: false,
             history: Default::default(),
+            kubeconfig: None,
         });
         self.focus_yaml_tab();
         let bus = self.bus.clone();
@@ -2472,6 +2640,9 @@ impl App {
         if !(y.editing && y.dirty && !y.saving && y.parse_error.is_none()) {
             return;
         }
+        if y.kubeconfig.is_some() {
+            return self.save_kubeconfig();
+        }
         let yaml = y.content.text();
         y.saving = true;
         y.save_error = None;
@@ -2623,13 +2794,17 @@ impl App {
     /// The YAML editor is on screen: floating, or its bottom panel tab is showing.
     fn yaml_visible(&self) -> bool {
         self.yaml.is_some()
-            && (!self.settings.yaml_docked
+            && (!self.yaml_docked()
                 || (self.dock_shows_yaml() && self.settings.log_mode != LogPanelMode::Collapsed))
     }
 
     /// The YAML editor is open as a bottom panel tab.
     fn yaml_docked(&self) -> bool {
-        self.settings.yaml_docked && self.yaml.is_some()
+        self.settings.yaml_docked
+            && self
+                .yaml
+                .as_ref()
+                .is_some_and(|y| y.kubeconfig.is_none())
     }
 
     /// Bottom panel tabs: logs, then shells, then the docked YAML editor.
@@ -3242,6 +3417,39 @@ fn default_kubeconfig() -> Option<PathBuf> {
     dirs::home_dir()
         .map(|h| h.join(".kube").join("config"))
         .filter(|p| p.is_file())
+}
+
+const KUBECONFIG_TEMPLATE: &str = "\
+apiVersion: v1
+kind: Config
+clusters:
+  - name: my-cluster
+    cluster:
+      server: https://example.com:6443
+      certificate-authority-data: \"\"
+users:
+  - name: my-user
+    user:
+      token: \"\"
+contexts:
+  - name: my-context
+    context:
+      cluster: my-cluster
+      user: my-user
+current-context: my-context
+";
+
+/// Writes a file only the user can read (kubeconfigs hold credentials).
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(text.as_bytes())
 }
 
 fn pick_kubeconfig() -> Option<PathBuf> {
