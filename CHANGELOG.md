@@ -5,6 +5,8 @@ and match the `v<version>` git tags.
 
 ## [Unreleased]
 
+## [1.3.4] - 2026-12-03
+
 ### Added
 - Paste a kubeconfig instead of picking a file: "Paste kubeconfig text…" in the new tab
   (+) menu and on the welcome screen opens it in the editor. Name the file and Save and open
